@@ -27,3 +27,7 @@
 # Archives and media exports at the project root
 *.rar
 *.gif
+
+# Native plugin build outputs (source and build files are tracked)
+Plugin/libs/
+Plugin/jni/libs/
