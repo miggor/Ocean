@@ -1,0 +1,327 @@
+// Ocean FFT Compute Shader - v2.0 - 修复归一化
+#pragma kernel InitSpectrum
+#pragma kernel UpdateSpectrum
+#pragma kernel FFTHorizontal
+#pragma kernel FFTVertical
+#pragma kernel UpdateMesh
+#pragma kernel CopyBuffer
+
+// 常量
+#define PI 3.14159265359
+#define TWO_PI 6.28318530718
+#define VERSION_NO_NORMALIZATION 1
+
+// 参数
+int N;
+int Nplus1;
+float oceanLength;  // 重命名以避免与内置函数length()冲突
+float A;
+float2 w;
+float time;
+int randomSeed;
+float lambda;
+int stage;
+
+// 缓冲区
+RWStructuredBuffer<float2> H0;
+RWStructuredBuffer<float2> H0Conj;
+RWStructuredBuffer<float2> Ht;
+RWStructuredBuffer<float2> HtSlopeX;
+RWStructuredBuffer<float2> HtSlopeZ;
+RWStructuredBuffer<float2> HtDX;
+RWStructuredBuffer<float2> HtDZ;
+
+RWStructuredBuffer<float2> Input;
+RWStructuredBuffer<float2> Output;
+
+RWStructuredBuffer<float3> Vertices;
+RWStructuredBuffer<float3> Normals;
+
+RWStructuredBuffer<uint> BitReverse;
+
+// 复数乘法
+float2 ComplexMult(float2 a, float2 b)
+{
+    return float2(a.x * b.x - a.y * b.y, a.x * b.y + a.y * b.x);
+}
+
+// 复数共轭
+float2 ComplexConj(float2 a)
+{
+    return float2(a.x, -a.y);
+}
+
+// 简单的伪随机数
+float Hash(float2 p)
+{
+    float h = dot(p, float2(127.1, 311.7));
+    return frac(sin(h + float(randomSeed)) * 43758.5453123);
+}
+
+// 高斯随机数（Box-Muller变换）
+float2 GaussianRandom(float2 uv)
+{
+    float u1 = Hash(uv);
+    float u2 = Hash(uv + float2(1.0, 1.0));
+    
+    // 避免log(0)
+    u1 = max(u1, 1e-6);
+    
+    float r = sqrt(-2.0 * log(u1));
+    float theta = TWO_PI * u2;
+    
+    return float2(r * cos(theta), r * sin(theta));
+}
+
+// Phillips频谱
+float Phillips(float2 k)
+{
+    float k_length = length(k);
+    if (k_length < 0.000001)
+        return 0.0;
+    
+    float k_length2 = k_length * k_length;
+    float k_length4 = k_length2 * k_length2;
+    
+    float2 k_norm = normalize(k);
+    float2 w_norm = normalize(w);
+    float k_dot_w = dot(k_norm, w_norm);
+    float k_dot_w6 = k_dot_w * k_dot_w * k_dot_w * k_dot_w * k_dot_w * k_dot_w;
+    
+    float w_length = length(w);
+    float L = w_length * w_length / 9.81;
+    float L2 = L * L;
+    
+    float damping = 0.001;
+    float l2 = L2 * damping * damping;
+    
+    return A * exp(-1.0 / (k_length2 * L2)) / k_length4 * k_dot_w6 * exp(-k_length2 * l2);
+}
+
+// 色散关系
+float Dispersion(float2 k)
+{
+    float w_0 = TWO_PI / 200.0;
+    float k_length = length(k);
+    return floor(sqrt(9.81 * k_length) / w_0) * w_0;
+}
+
+// Kernel 1: 初始化频谱
+[numthreads(8, 8, 1)]
+void InitSpectrum(uint3 id : SV_DispatchThreadID)
+{
+    if (id.x >= (uint)N || id.y >= (uint)N)
+        return;
+    
+    int index = id.y * N + id.x;
+    int n = (int)id.x;
+    int m = (int)id.y;
+    
+    // 计算波数k(n, m)
+    float2 k = float2(
+        PI * (2.0 * n - N) / oceanLength,
+        PI * (2.0 * m - N) / oceanLength
+    );
+    
+    // Phillips频谱 P(k)
+    float ph = Phillips(k);
+    // 为每个(n,m)生成唯一的随机数种子
+    float2 gaussian = GaussianRandom((float2(n, m) + 0.5) / float(N));
+    
+    H0[index] = gaussian * sqrt(ph / 2.0);
+    
+    // 共轭频谱 h0*(-k) = h0*(k(-n, -m))
+    // 重新计算k(-n, -m)的Phillips谱
+    float2 k_neg = float2(
+        PI * (2.0 * (-n) - N) / oceanLength,
+        PI * (2.0 * (-m) - N) / oceanLength
+    );
+    float ph_neg = Phillips(k_neg);
+    // 为(-n,-m)生成不同的随机数：使用偏移确保与(n,m)不同
+    float2 gaussian_neg = GaussianRandom((float2(N * 2 + n, N * 2 + m) + 0.5) / float(N));
+    
+    H0Conj[index] = ComplexConj(gaussian_neg * sqrt(ph_neg / 2.0));
+}
+
+// Kernel 2: 更新频谱
+[numthreads(8, 8, 1)]
+void UpdateSpectrum(uint3 id : SV_DispatchThreadID)
+{
+    if (id.x >= (uint)N || id.y >= (uint)N)
+        return;
+    
+    int index = id.y * N + id.x;
+    int n = (int)id.x;
+    int m = (int)id.y;
+    
+    // 计算波数k(n, m) - 与CPU版本完全一致
+    float kx = PI * (2.0 * n - N) / oceanLength;
+    float kz = PI * (2.0 * m - N) / oceanLength;
+    float2 k = float2(kx, kz);
+    float k_length = length(k);
+    
+    // 时间演化 - 与CPU版本的hTilde函数一致
+    float omegat = Dispersion(k) * time;
+    float2 exp_iwt = float2(cos(omegat), sin(omegat));
+    float2 exp_niwt = float2(cos(omegat), -sin(omegat));
+    
+    float2 h0 = H0[index];
+    float2 h0_conj = H0Conj[index];
+    
+    // h(k,t) = h0(k) * e^(iωt) + h0*(-k) * e^(-iωt)
+    Ht[index] = ComplexMult(h0, exp_iwt) + ComplexMult(h0_conj, exp_niwt);
+    
+    // 斜率频谱 - 与CPU版本一致
+    HtSlopeX[index] = ComplexMult(Ht[index], float2(0, kx));
+    HtSlopeZ[index] = ComplexMult(Ht[index], float2(0, kz));
+    
+    // 位移频谱 - 与CPU版本一致
+    if (k_length < 0.000001)
+    {
+        HtDX[index] = float2(0, 0);
+        HtDZ[index] = float2(0, 0);
+    }
+    else
+    {
+        HtDX[index] = ComplexMult(Ht[index], float2(0, -kx / k_length));
+        HtDZ[index] = ComplexMult(Ht[index], float2(0, -kz / k_length));
+    }
+}
+
+// Kernel 3: IFFT - 水平方向 (使用简单DFT - 性能较低但正确)
+[numthreads(8, 8, 1)]
+void FFTHorizontal(uint3 id : SV_DispatchThreadID)
+{
+    if (id.x >= (uint)N || id.y >= (uint)N)
+        return;
+    
+    int m = id.y;
+    int n = id.x;
+    int index = m * N + n;
+    
+    // IDFT (逆离散傅里叶变换)
+    float2 sum = float2(0, 0);
+    
+    for (int k = 0; k < N; k++)
+    {
+        int k_index = m * N + k;
+        float angle = TWO_PI * float(k * n) / float(N);
+        float2 twiddle = float2(cos(angle), sin(angle));
+        sum += ComplexMult(Input[k_index], twiddle);
+    }
+    
+    // 水平方向不除以N，保持原始幅度
+    Output[index] = sum;
+}
+
+// Kernel 4: 垂直IFFT
+[numthreads(8, 8, 1)]
+void FFTVertical(uint3 id : SV_DispatchThreadID)
+{
+    if (id.x >= (uint)N || id.y >= (uint)N)
+        return;
+    
+    int m = id.y;
+    int n = id.x;
+    int index = m * N + n;
+    
+    // IDFT (逆离散傅里叶变换)
+    float2 sum = float2(0, 0);
+    
+    for (int k = 0; k < N; k++)
+    {
+        int k_index = k * N + n;
+        float angle = TWO_PI * float(k * m) / float(N);
+        float2 twiddle = float2(cos(angle), sin(angle));
+        sum += ComplexMult(Input[k_index], twiddle);
+    }
+    
+    // 不归一化！与CPU版本的Cooley-Tukey IDFT保持一致
+    // Phillips谱的振幅A已经考虑了FFT的缩放
+    Output[index] = sum;
+}
+
+// Kernel 5: 更新网格
+[numthreads(8, 8, 1)]
+void UpdateMesh(uint3 id : SV_DispatchThreadID)
+{
+    if (id.x >= (uint)N || id.y >= (uint)N)
+        return;
+    
+    int index_N = id.y * N + id.x;
+    int index_Nplus1 = id.y * Nplus1 + id.x;
+    
+    // 棋盘符号
+    float sign = ((id.x + id.y) & 1) == 0 ? 1.0 : -1.0;
+    
+    // 提取结果（实部）
+    float height = Ht[index_N].x * sign;
+    float dx = HtDX[index_N].x * sign * lambda;
+    float dz = HtDZ[index_N].x * sign * lambda;
+    float slopeX = HtSlopeX[index_N].x * sign;
+    float slopeZ = HtSlopeZ[index_N].x * sign;
+    
+    // 原始位置
+    float3 originalPos = float3(
+        ((int)id.x - N / 2.0) * oceanLength / N,
+        0,
+        ((int)id.y - N / 2.0) * oceanLength / N
+    );
+    
+    // 更新顶点
+    Vertices[index_Nplus1] = float3(
+        originalPos.x + dx,
+        height,
+        originalPos.z + dz
+    );
+    
+    // 更新法线
+    float3 normal = normalize(float3(-slopeX, 1.0, -slopeZ));
+    Normals[index_Nplus1] = normal;
+    
+    // 边界平铺
+    if (id.x == 0)
+    {
+        int idx = index_Nplus1 + N;
+        Vertices[idx] = float3(
+            originalPos.x + oceanLength + dx,
+            height,
+            originalPos.z + dz
+        );
+        Normals[idx] = normal;
+    }
+    
+    if (id.y == 0)
+    {
+        int idx = index_Nplus1 + Nplus1 * N;
+        Vertices[idx] = float3(
+            originalPos.x + dx,
+            height,
+            originalPos.z + oceanLength + dz
+        );
+        Normals[idx] = normal;
+    }
+    
+    if (id.x == 0 && id.y == 0)
+    {
+        int idx = index_Nplus1 + N + Nplus1 * N;
+        Vertices[idx] = float3(
+            originalPos.x + oceanLength + dx,
+            height,
+            originalPos.z + oceanLength + dz
+        );
+        Normals[idx] = normal;
+    }
+}
+
+// Kernel 6: 复制Buffer（GPU端操作，避免CPU-GPU数据传输）
+// 复制方向：Input → Output
+[numthreads(8, 8, 1)]
+void CopyBuffer(uint3 id : SV_DispatchThreadID)
+{
+    if (id.x >= (uint)N || id.y >= (uint)N)
+        return;
+    
+    int index = id.y * N + id.x;
+    Output[index] = Input[index];  // Output = Input (目标 = 源)
+}

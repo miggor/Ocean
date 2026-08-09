@@ -1,0 +1,25 @@
+// 简单测试Compute Shader
+#pragma kernel SimpleWave
+
+int N;
+float time;
+RWStructuredBuffer<float3> Vertices;
+
+[numthreads(8, 8, 1)]
+void SimpleWave(uint3 id : SV_DispatchThreadID)
+{
+    int Nplus1 = N + 1;
+    if (id.x >= (uint)Nplus1 || id.y >= (uint)Nplus1)
+        return;
+    
+    int index = id.y * Nplus1 + id.x;
+    
+    // 生成简单的sin波
+    float x = (float)id.x;
+    float z = (float)id.y;
+    float height = sin(x * 0.5 + time) * cos(z * 0.5 + time) * 2.0;
+    
+    Vertices[index] = float3(x, height, z);
+}
+
+

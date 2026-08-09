@@ -1,0 +1,29 @@
+# Unity generated and local-only files
+[Ll]ibrary/
+[Tt]emp/
+[Oo]bj/
+[Bb]uild/
+[Bb]uilds/
+[Ll]ogs/
+[Uu]serSettings/
+[Mm]emoryCaptures/
+1_BurstDebugInformation_DoNotShip/
+
+# IDE and generated project files
+.vs/
+.vscode/
+*.csproj
+*.sln
+*.suo
+*.user
+*.userprefs
+*.pidb
+*.booproj
+*.unityproj
+*.tmp
+*.apk
+*.aab
+
+# Archives and media exports at the project root
+*.rar
+*.gif
